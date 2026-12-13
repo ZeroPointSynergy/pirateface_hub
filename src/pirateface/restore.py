@@ -45,7 +45,7 @@ def _torrents_in(root):
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         dirnames[:] = [d for d in dirnames if not _linked(here / d)]
-        found += [here / f for f in filenames if f.endswith(".torrent") and not _linked(here / f)]
+        found += [here / f for f in filenames if f.lower().endswith(".torrent") and not _linked(here / f)]
     return sorted(found)
 
 
