@@ -36,7 +36,12 @@ jobs:
       - run: uv run --frozen --only-group dev vulture # settings: [tool.vulture] in pyproject.toml
 
   tests:
-    runs-on: ubuntu-latest
+    strategy:
+      # Both platforms report: one red job must not hide the other.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
