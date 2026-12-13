@@ -35,7 +35,7 @@ def held_lease_id(answer):
     return lease_id if isinstance(lease_id, str) and LEASE_ID.fullmatch(lease_id) else None
 
 
-def lease(key, name=None, max_bytes=None):
+def lease(key, name=None, max_bytes=None, post=request):
     """Take one job. 200 with the job, 204 when nothing is queued. name is an optional lane label.
     max_bytes caps the model size in bytes (0 = no cap); absent means the server's default cap."""
     body = {}
@@ -43,10 +43,10 @@ def lease(key, name=None, max_bytes=None):
         body["name"] = name
     if max_bytes is not None:
         body["maxBytes"] = max_bytes
-    return request("/api/work/lease", key, body)
+    return post("/api/work/lease", key, body)
 
 
-def renew(key, lease_id, bytes_done=None, bytes_total=None, name=None):
+def renew(key, lease_id, bytes_done=None, bytes_total=None, name=None, post=request):
     """Keep a lease. bytes_done and bytes_total are the progress the rescue board draws."""
     body = {"leaseId": lease_id}
     if name:
@@ -54,17 +54,17 @@ def renew(key, lease_id, bytes_done=None, bytes_total=None, name=None):
     if bytes_done is not None:
         body["bytesDone"] = int(bytes_done)
         body["bytesTotal"] = int(bytes_total)
-    return request("/api/work/lease", key, body, timeout=30)
+    return post("/api/work/lease", key, body, timeout=30)
 
 
-def release(key, lease_id):
+def release(key, lease_id, post=request):
     """Give a lease back after a failed build, so the lane can lease again at once instead of after it lapses."""
-    return request("/api/work/lease", key, {"leaseId": lease_id, "release": True}, timeout=30)
+    return post("/api/work/lease", key, {"leaseId": lease_id, "release": True}, timeout=30)
 
 
-def complete(key, lease_id, torrent, manifest, block_proofs=None):
+def complete(key, lease_id, torrent, manifest, block_proofs=None, post=request):
     """Post the .torrent (bytes) and the per-file SHA-256 manifest for a job, plus the block proof fields
     from proofs.answer()."""
     body = {"leaseId": lease_id, "torrent": base64.b64encode(torrent).decode(), "manifest": manifest}
     body |= block_proofs or {}
-    return request("/api/work/complete", key, body, timeout=330)
+    return post("/api/work/complete", key, body, timeout=330)

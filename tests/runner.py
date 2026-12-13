@@ -1,0 +1,160 @@
+"""The work loop, driven through run() with a scripted site and a sleep that records instead of waiting.
+
+    uv run --frozen python -m unittest discover -s tests -t . -p "*.py" -v
+
+Three callables are passed in, and the defaults are what production uses: `post` is every site call,
+`sleep` is every pause, and `trackers_of` is where the tracker list comes from. Nothing inside the loop is
+patched, so these cases keep working when it is rearranged.
+
+What a mistake in this loop costs: a lease that never clears polls forever, a failed job spins with no pause,
+and a checkpoint naming another lease stops the lane taking work. All three are cases here.
+"""
+
+import contextlib
+import io
+import os
+import pathlib
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+from pirateface.work import checkpoint, runner, state
+
+HELD = "6ad1f0c4-0c1e-4f8a-9a56-77f9a1c0b7d2"
+OTHER = "0b7c2d31-9f4e-4a1b-8c6d-5e2f1a0b9c8d"
+
+
+class StopLoop(Exception):
+    """Raised by the recording sleep to end a loop that would otherwise run forever."""
+
+
+class Script:
+    """A site that answers from a list and records what it was asked."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    def __call__(self, path, key, body, timeout=120):
+        self.calls.append((path, dict(body), timeout))
+        if not self.answers:
+            raise AssertionError(f"the loop asked more often than the script allows: {path} {body}")
+        return self.answers.pop(0)
+
+    def paths(self):
+        return [p for p, _b, _t in self.calls]
+
+
+class Sleeps:
+    """Records each pause; raises StopLoop once the expected number have been seen."""
+
+    def __init__(self, expect):
+        self.expect = expect
+        self.seen = []
+
+    def __call__(self, seconds):
+        self.seen.append(seconds)
+        if len(self.seen) >= self.expect:
+            raise StopLoop
+
+
+class Loop(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        # The base file lives in the same temp dir; the lane's own checkpoint is the name-suffixed one,
+        # which is the file the loop actually reads and the one this lane must not lose.
+        self.state_file = self.dir / "work-lease-t.json"
+        self.saved = (checkpoint.STATE_FILE, os.environ.get("PIRATEFACE_KEY"))
+        checkpoint.STATE_FILE = self.dir / "work-lease.json"
+        os.environ["PIRATEFACE_KEY"] = "pfct_" + "0" * 32
+        self.args = SimpleNamespace(
+            name="t",
+            once=False,
+            idle=7,
+            max_size=None,
+            max_download_rate=None,
+            connections=1,
+            hashing_threads=1,
+            clear_progress=False,
+            yes=True,
+        )
+
+    def tearDown(self):
+        checkpoint.STATE_FILE, key = self.saved
+        if key is None:
+            os.environ.pop("PIRATEFACE_KEY", None)
+        else:
+            os.environ["PIRATEFACE_KEY"] = key
+        self.tmp.cleanup()
+
+    def drive(self, script, pauses):
+        sleeps = Sleeps(len(pauses))
+        with self.assertRaises(StopLoop):
+            runner.run(self.args, post=script, sleep=sleeps, trackers_of=lambda key: [])
+        self.assertEqual(sleeps.seen, pauses)
+        return sleeps
+
+    def test_a_held_lease_waits_it_out_then_asks_again(self):
+        """The site says this account still holds a lease: wait past the lapse rather than poll inside it."""
+        script = Script((409, {"leaseId": HELD, "error": "lease already held"}), (204, None))
+        self.drive(script, [runner.LEASE_HELD_PAUSE, self.args.idle])
+        self.assertEqual(script.paths(), ["/api/work/lease", "/api/work/lease"])
+        self.assertEqual(runner.LEASE_HELD_PAUSE, 660)
+
+    def test_an_expired_saved_lease_is_dropped_and_the_lane_takes_a_new_job(self):
+        """A checkpoint on disk is resumed at startup. When the site says that lease is gone, the lane drops
+        the lease, keeps its hashed files, and asks for the next job instead of stopping."""
+        state.save(
+            {"leaseId": OTHER, "repoId": "a/b", "revision": "c" * 40, "files": [{"path": "x.gguf", "size": 1}]},
+            "t",
+        )
+        script = Script((410, {"error": "expired"}), (204, None))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.drive(script, [self.args.idle])
+        self.assertIn("expired", err.getvalue())
+        self.assertFalse(self.state_file.exists(), "the expired lease checkpoint was kept")
+        self.assertEqual(script.paths(), ["/api/work/lease", "/api/work/lease"])
+
+    def test_a_failed_poll_doubles_the_pause_and_a_site_answer_resets_it(self):
+        """30, then 60, then the answer to an empty queue resets it so the next failure starts at 30 again."""
+        empty = (204, None)
+        script = Script((503, {"error": "busy"}), (503, {"error": "busy"}), empty, (503, {"error": "busy"}), empty)
+        self.drive(script, [30, 60, self.args.idle, 30, self.args.idle])
+        self.assertEqual(script.paths().count("/api/work/lease"), 5)
+
+    def test_a_poll_that_could_not_reach_the_site_is_the_same_curve(self):
+        script = Script((0, {"error": "could not reach"}), (204, None))
+        self.drive(script, [30, self.args.idle])
+
+    def test_nothing_queued_waits_the_idle_interval_and_says_so(self):
+        script = Script((204, None), (204, None))
+        sleeps = Sleeps(1)
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(StopLoop):
+            runner.run(self.args, post=script, sleep=sleeps, trackers_of=lambda key: [])
+        self.assertEqual(sleeps.seen, [self.args.idle])
+        self.assertIn(f"Checking again in {self.args.idle} s", out.getvalue())
+
+    def test_once_exits_on_a_held_lease_instead_of_waiting(self):
+        """--once must not sit in a 660 s pause: it reports and returns."""
+        self.args.once = True
+        script = Script((409, {"leaseId": HELD, "error": "lease already held"}))
+        with self.assertRaises(SystemExit) as raised:
+            runner.run(self.args, post=script, sleep=Sleeps(0), trackers_of=lambda key: [])
+        self.assertIn("lease already held", str(raised.exception.code))
+
+    def test_once_exits_clean_when_nothing_is_queued(self):
+        self.args.once = True
+        script = Script((204, None))
+        self.assertEqual(runner.run(self.args, post=script, sleep=Sleeps(0), trackers_of=lambda key: []), 0)
+
+    def test_the_wait_is_announced_on_stderr(self):
+        script = Script((409, {"leaseId": HELD, "error": "lease already held"}), (204, None))
+        sleeps = Sleeps(2)
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(StopLoop):
+            runner.run(self.args, post=script, sleep=sleeps, trackers_of=lambda key: [])
+        self.assertIn(f"Asking again in {runner.LEASE_HELD_PAUSE} s", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

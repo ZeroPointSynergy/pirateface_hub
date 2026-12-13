@@ -9,7 +9,7 @@ from typing import Any
 from pirateface.client import api
 from pirateface.config import API
 from pirateface.seed import user
-from pirateface.work import checkpoint, state
+from pirateface.work import checkpoint, site, state
 from pirateface.work.errors import LeaseHeld, Oversize, WorkError, WorkUnreachable
 from pirateface.work.runner.jobs import _resume_once, _work_once
 
@@ -74,7 +74,11 @@ def _consent():
         raise user.SeedError("not started")
 
 
-def run(args):
+def run(args, *, post=site.request, sleep=time.sleep, trackers_of=api.trackers):
+    """Run the loop. post, sleep and trackers_of are the three things a test needs to hold: every site call
+    funnels through post(path, key, body, timeout), the loop sleeps through sleep(seconds), and the tracker
+    list comes from trackers_of(key) instead of a request. The defaults are what production uses, so passing
+    none of them changes nothing."""
     user.YES = args.yes
     try:
         key = user.load_key()
@@ -87,18 +91,18 @@ def run(args):
         except OSError as e:
             sys.exit(f"error: could not remove progress checkpoint: {e}")
         print("Discarded saved progress hashes for this worker; the saved lease was not changed.")
-    trackers = api.trackers(key)
+    trackers = trackers_of(key)
     max_bytes = None if args.max_size is None else args.max_size * 1024**3
     max_download_rate = None if args.max_download_rate is None else args.max_download_rate * 1_000_000
     try:
         with state.lock(args.name):
-            return _run_locked(args, key, trackers, max_bytes, max_download_rate)
+            return _run_locked(args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep)
     except state.CheckpointLocked:
         label = args.name or "default"
         sys.exit(f"error: worker {label} already has an active checkpoint lock; stop it or choose another --name")
 
 
-def _step(args, loop, key, trackers, max_bytes, max_download_rate):
+def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post=site.request):
     """Run one poll and turn its result into the next typed verdict. Exits via sys.exit on the failure paths
     exactly as the loop always has; the loop owns the sleep and the print."""
     backoff = loop.backoff
@@ -113,6 +117,7 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate):
                 max_download_rate,
                 args.connections,
                 threads=args.hashing_threads,
+                post=post,
             )
             if listed is None:
                 # The site answered, so the site is not unreachable: this saved lease cannot be kept
@@ -121,7 +126,14 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate):
             loop = LoopState(None, backoff)
         else:
             listed = _work_once(
-                key, trackers, args.name, max_bytes, max_download_rate, args.connections, threads=args.hashing_threads
+                key,
+                trackers,
+                args.name,
+                max_bytes,
+                max_download_rate,
+                args.connections,
+                threads=args.hashing_threads,
+                post=post,
             )
     except LeaseHeld as e:
         if args.once:
@@ -202,18 +214,18 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate):
     return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))
 
 
-def _run_locked(args, key, trackers, max_bytes, max_download_rate):
+def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post=site.request, sleep=time.sleep):
     try:
         pending = state.load(args.name)
     except OSError as e:
         sys.exit(f"error: {e}")
     loop = LoopState(pending=pending)
     while True:
-        outcome = _step(args, loop, key, trackers, max_bytes, max_download_rate)
+        outcome = _step(args, loop, key, trackers, max_bytes, max_download_rate, post=post)
         if outcome.message:
             print(outcome.message, file=sys.stderr if outcome.stderr else None)
         if outcome.sleep is not None:
-            time.sleep(outcome.sleep)
+            sleep(outcome.sleep)
         if outcome.action is NextAction.EXIT:
             return outcome.exit_code
         loop = outcome.state

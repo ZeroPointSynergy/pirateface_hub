@@ -12,10 +12,10 @@ from pirateface.work.renewal import Lease
 from pirateface.work.runner.helpers import _job_size, _said
 
 
-def _release(key, job):
+def _release(key, job, post=site.request):
     """Give the lease back, best effort: unanswered, the lease lapses on its own. Never masks the
     outcome the caller is already deciding."""
-    site.release(key, job["leaseId"])
+    site.release(key, job["leaseId"], post=post)
 
 
 def _process_job(
@@ -28,6 +28,7 @@ def _process_job(
     connections=source.CONNECTIONS,
     *,
     threads=1,
+    post=site.request,
 ):
     total = _job_size(job, max_bytes)
     ui.aligned(
@@ -85,7 +86,7 @@ def _process_job(
         raise
     except (WorkError, user.SeedError) as e:
         state.clear(name, files=not isinstance(e, LeaseLost))
-        _release(key, job)
+        _release(key, job, post=post)
         raise
     except (OSError, RuntimeError):
         # A local failure in the job path (an unreadable file, a full disk on the checkpoint, an
@@ -93,9 +94,9 @@ def _process_job(
         # back so the site can offer the row again, keep the checkpoint for the next run, and let the
         # caller turn it into a clean message instead of a traceback.
         with contextlib.suppress(Exception):
-            _release(key, job)
+            _release(key, job, post=post)
         raise
-    status, answer = site.complete(key, job["leaseId"], data, manifest, block_proofs)
+    status, answer = site.complete(key, job["leaseId"], data, manifest, block_proofs, post=post)
     if site.transient(status):
         raise WorkUnreachable(f"could not submit the torrent: {_said(answer, 'the site could not be reached')}")
     # A 200 body answers only when the site served the request: ok with a known status and no error key.
@@ -118,23 +119,31 @@ def _process_job(
         # The site answered 200 but not with a listing: a refused job. Release the lease and clear the
         # checkpoint, as the other refused paths do, so the next poll can take the next job; keeping the
         # checkpoint would re-submit the refused lease forever.
-        _release(key, job)
+        _release(key, job, post=post)
         state.clear(name, files=True)
         print(f"    Not listed (unexpected 200 body): {answer!r}")
         return False
     # A refused job: clear the checkpoint and release the lease, so the next poll can take the next job
     # instead of holding this one for the lease's 10-minute lapse.
-    _release(key, job)
+    _release(key, job, post=post)
     state.clear(name, files=True)
     print(f"    Not listed ({status}): {_said(answer, 'request failed')}")
     return False
 
 
 def _work_once(
-    key, trackers, name, max_bytes=None, max_download_rate=None, connections=source.CONNECTIONS, *, threads=1
+    key,
+    trackers,
+    name,
+    max_bytes=None,
+    max_download_rate=None,
+    connections=source.CONNECTIONS,
+    *,
+    threads=1,
+    post=site.request,
 ):
     """Take one new job. Returns None if none was queued, else True if listed, False if refused."""
-    status, job = site.lease(key, name, max_bytes)
+    status, job = site.lease(key, name, max_bytes, post=post)
     if status == 204:
         return None
     if status == 409:
@@ -146,7 +155,7 @@ def _work_once(
         if saved and saved.get("leaseId") == lease_id:
             print(f"Resuming saved lease for {saved['job'].get('repoId', 'model')}.")
             resumed = _resume_once(
-                key, trackers, name, saved, max_bytes, max_download_rate, connections, threads=threads
+                key, trackers, name, saved, max_bytes, max_download_rate, connections, threads=threads, post=post
             )
             if resumed is None:
                 # The saved lease expired between the 409 and renew. Let the main loop pause and ask for the next
@@ -161,11 +170,20 @@ def _work_once(
         raise WorkUnreachable(f"lease refused ({status}): {_said(job, 'request failed')}")
     if status != 200:
         raise user.SeedError(f"lease refused ({status}): {(job or {}).get('error', 'request failed')}")
-    return _process_job(job, key, trackers, name, max_bytes, max_download_rate, connections, threads=threads)
+    return _process_job(job, key, trackers, name, max_bytes, max_download_rate, connections, threads=threads, post=post)
 
 
 def _resume_once(
-    key, trackers, name, saved, max_bytes=None, max_download_rate=None, connections=source.CONNECTIONS, *, threads=1
+    key,
+    trackers,
+    name,
+    saved,
+    max_bytes=None,
+    max_download_rate=None,
+    connections=source.CONNECTIONS,
+    *,
+    threads=1,
+    post=site.request,
 ):
     """Renew and process the saved job. Returns None if the saved lease expired."""
     try:
@@ -173,7 +191,7 @@ def _resume_once(
     except Oversize:
         state.clear(name)
         raise
-    status, answer = site.renew(key, saved["leaseId"], name=name)
+    status, answer = site.renew(key, saved["leaseId"], name=name, post=post)
     if status in {401, 403, 404, 410}:
         state.clear(name, files=False)  # keep finished-file and piece checkpoints for a later lease
         reason = "expired" if status == 410 else f"could not be renewed ({status})"
@@ -184,4 +202,6 @@ def _resume_once(
     if status != 200:
         raise user.SeedError(f"could not resume lease ({status}): {_said(answer, 'request failed')}")
     print(f"Resuming {saved['job'].get('repoId', 'saved job')}.")
-    return _process_job(saved["job"], key, trackers, name, max_bytes, max_download_rate, connections, threads=threads)
+    return _process_job(
+        saved["job"], key, trackers, name, max_bytes, max_download_rate, connections, threads=threads, post=post
+    )
