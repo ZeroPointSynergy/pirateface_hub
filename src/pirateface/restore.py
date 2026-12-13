@@ -1,6 +1,7 @@
 """pf restore: upload .torrent files to restore missing metadata on Pirate Face."""
 
 import http.client
+import os
 import sys
 from pathlib import Path
 
@@ -30,12 +31,31 @@ def _scrub(data):
         return None
 
 
+def _linked(p):
+    """A symlink, or a Windows directory junction. A junction is not a symlink to is_symlink(), and it needs no
+    administrator rights to create, so both have to be checked."""
+    return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+
+
+def _torrents_in(root):
+    """Every .torrent under root without leaving it. The walk is written out instead of using rglob because what
+    a linked directory does differs by interpreter: 3.12 walks through a symlinked directory, 3.13 does not, and
+    neither treats a junction as a symlink. Anything reached through a link is a file the user did not name."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        here = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if not _linked(here / d)]
+        found += [here / f for f in filenames if f.endswith(".torrent") and not _linked(here / f)]
+    return sorted(found)
+
+
 def _collect(paths):
     seen, files = set(), []
     for raw in paths:
         p = Path(raw).expanduser()
         if p.is_dir():
-            candidates = sorted(p.rglob("*.torrent"))
+            # A file named on the command line is taken as named, link or not. Only the walk is strict.
+            candidates = _torrents_in(p)
         elif p.is_file():
             candidates = [p]
         else:
