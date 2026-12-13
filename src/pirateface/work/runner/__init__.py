@@ -74,11 +74,19 @@ def _consent():
         raise user.SeedError("not started")
 
 
-def run(args, *, post=site.request, sleep=time.sleep, trackers_of=api.trackers):
-    """Run the loop. post, sleep and trackers_of are the three things a test needs to hold: every site call
-    funnels through post(path, key, body, timeout), the loop sleeps through sleep(seconds), and the tracker
-    list comes from trackers_of(key) instead of a request. The defaults are what production uses, so passing
-    none of them changes nothing."""
+def run(args, *, post=None, sleep=None, trackers_of=None):
+    """Run the loop. post, sleep and trackers_of are the three things a test needs to hold: every site call the
+    loop itself makes goes through post(path, key, body, timeout), every pause goes through sleep(seconds), and
+    the tracker list comes from trackers_of(key) instead of a request. The defaults are what production uses, so
+    passing none of them changes nothing. They are resolved at call time rather than bound as defaults, so a test
+    that patches api.trackers or site.request still sees its patch.
+
+    What the seam does not cover: once a job is leased, its heartbeat (renewal.Lease), the build and the block
+    proofs call the API directly, so a test that scripts a 200 job would still reach the network. The cases in
+    tests/runner.py stop at the poll boundary for that reason."""
+    post = post or site.request
+    sleep = sleep or time.sleep
+    trackers_of = trackers_of or api.trackers
     user.YES = args.yes
     try:
         key = user.load_key()
@@ -102,7 +110,7 @@ def run(args, *, post=site.request, sleep=time.sleep, trackers_of=api.trackers):
         sys.exit(f"error: worker {label} already has an active checkpoint lock; stop it or choose another --name")
 
 
-def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post=site.request):
+def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post=None):
     """Run one poll and turn its result into the next typed verdict. Exits via sys.exit on the failure paths
     exactly as the loop always has; the loop owns the sleep and the print."""
     backoff = loop.backoff
@@ -214,11 +222,13 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post=site.
     return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))
 
 
-def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post=site.request, sleep=time.sleep):
+def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post=None, sleep=None):
     try:
         pending = state.load(args.name)
     except OSError as e:
         sys.exit(f"error: {e}")
+    post = post or site.request
+    sleep = sleep or time.sleep
     loop = LoopState(pending=pending)
     while True:
         outcome = _step(args, loop, key, trackers, max_bytes, max_download_rate, post=post)

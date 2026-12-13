@@ -2,12 +2,16 @@
 
     uv run --frozen python -m unittest discover -s tests -t . -p "*.py" -v
 
-Three callables are passed in, and the defaults are what production uses: `post` is every site call,
-`sleep` is every pause, and `trackers_of` is where the tracker list comes from. Nothing inside the loop is
+Three callables are passed in, and the defaults are what production uses: `post` is every site call the loop
+makes, `sleep` is every pause, and `trackers_of` is where the tracker list comes from. Nothing inside the loop is
 patched, so these cases keep working when it is rearranged.
 
-What a mistake in this loop costs: a lease that never clears polls forever, a failed job spins with no pause,
-and a checkpoint naming another lease stops the lane taking work. All three are cases here.
+What these cases hold: a lease the site says is still held waits out the lapse instead of polling inside it, a
+failed poll doubles its pause and a site answer resets it, an expired saved lease is dropped without losing the
+lane's hashed files, and --once reports instead of waiting.
+
+What they do not cover: anything past the poll boundary. A leased job's heartbeat, build and block proofs call
+the API directly, so reaching that needs a seam of its own.
 """
 
 import contextlib
@@ -18,6 +22,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
+from pirateface.seed import user
 from pirateface.work import checkpoint, runner, state
 
 HELD = "6ad1f0c4-0c1e-4f8a-9a56-77f9a1c0b7d2"
@@ -65,7 +70,7 @@ class Loop(unittest.TestCase):
         # The base file lives in the same temp dir; the lane's own checkpoint is the name-suffixed one,
         # which is the file the loop actually reads and the one this lane must not lose.
         self.state_file = self.dir / "work-lease-t.json"
-        self.saved = (checkpoint.STATE_FILE, os.environ.get("PIRATEFACE_KEY"))
+        self.saved = (checkpoint.STATE_FILE, os.environ.get("PIRATEFACE_KEY"), user.YES)
         checkpoint.STATE_FILE = self.dir / "work-lease.json"
         os.environ["PIRATEFACE_KEY"] = "pfct_" + "0" * 32
         self.args = SimpleNamespace(
@@ -81,7 +86,7 @@ class Loop(unittest.TestCase):
         )
 
     def tearDown(self):
-        checkpoint.STATE_FILE, key = self.saved
+        checkpoint.STATE_FILE, key, user.YES = self.saved
         if key is None:
             os.environ.pop("PIRATEFACE_KEY", None)
         else:
@@ -105,15 +110,16 @@ class Loop(unittest.TestCase):
     def test_an_expired_saved_lease_is_dropped_and_the_lane_takes_a_new_job(self):
         """A checkpoint on disk is resumed at startup. When the site says that lease is gone, the lane drops
         the lease, keeps its hashed files, and asks for the next job instead of stopping."""
-        state.save(
-            {"leaseId": OTHER, "repoId": "a/b", "revision": "c" * 40, "files": [{"path": "x.gguf", "size": 1}]},
-            "t",
-        )
+        job = {"leaseId": OTHER, "repoId": "a/b", "revision": "c" * 40, "files": [{"path": "x.gguf", "size": 1}]}
+        state.save(job, "t")
+        checkpoint.save_files(job, 1 << 18, False, {}, "t")
+        hashed = checkpoint._path("t", "files")
         script = Script((410, {"error": "expired"}), (204, None))
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.drive(script, [self.args.idle])
         self.assertIn("expired", err.getvalue())
         self.assertFalse(self.state_file.exists(), "the expired lease checkpoint was kept")
+        self.assertTrue(hashed.exists(), "the lane's hashed files were thrown away with the lease")
         self.assertEqual(script.paths(), ["/api/work/lease", "/api/work/lease"])
 
     def test_a_failed_poll_doubles_the_pause_and_a_site_answer_resets_it(self):
@@ -124,8 +130,8 @@ class Loop(unittest.TestCase):
         self.assertEqual(script.paths().count("/api/work/lease"), 5)
 
     def test_a_poll_that_could_not_reach_the_site_is_the_same_curve(self):
-        script = Script((0, {"error": "could not reach"}), (204, None))
-        self.drive(script, [30, self.args.idle])
+        script = Script((0, {"error": "could not reach"}), (0, {"error": "could not reach"}), (204, None))
+        self.drive(script, [30, 60, self.args.idle])
 
     def test_nothing_queued_waits_the_idle_interval_and_says_so(self):
         script = Script((204, None), (204, None))

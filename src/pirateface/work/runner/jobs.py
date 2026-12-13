@@ -12,10 +12,10 @@ from pirateface.work.renewal import Lease
 from pirateface.work.runner.helpers import _job_size, _said
 
 
-def _release(key, job, post=site.request):
+def _release(key, job, post=None):
     """Give the lease back, best effort: unanswered, the lease lapses on its own. Never masks the
     outcome the caller is already deciding."""
-    site.release(key, job["leaseId"], post=post)
+    site.release(key, job["leaseId"], post=post or site.request)
 
 
 def _process_job(
@@ -28,8 +28,9 @@ def _process_job(
     connections=source.CONNECTIONS,
     *,
     threads=1,
-    post=site.request,
+    post=None,
 ):
+    post = post or site.request
     total = _job_size(job, max_bytes)
     ui.aligned(
         [
@@ -140,9 +141,10 @@ def _work_once(
     connections=source.CONNECTIONS,
     *,
     threads=1,
-    post=site.request,
+    post=None,
 ):
     """Take one new job. Returns None if none was queued, else True if listed, False if refused."""
+    post = post or site.request
     status, job = site.lease(key, name, max_bytes, post=post)
     if status == 204:
         return None
@@ -183,7 +185,7 @@ def _resume_once(
     connections=source.CONNECTIONS,
     *,
     threads=1,
-    post=site.request,
+    post=None,
 ):
     """Renew and process the saved job. Returns None if the saved lease expired."""
     try:
@@ -191,6 +193,7 @@ def _resume_once(
     except Oversize:
         state.clear(name)
         raise
+    post = post or site.request
     status, answer = site.renew(key, saved["leaseId"], name=name, post=post)
     if status in {401, 403, 404, 410}:
         state.clear(name, files=False)  # keep finished-file and piece checkpoints for a later lease
