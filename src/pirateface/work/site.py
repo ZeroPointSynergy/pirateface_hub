@@ -43,7 +43,7 @@ def lease(key, name=None, max_bytes=None, post=None):
         body["name"] = name
     if max_bytes is not None:
         body["maxBytes"] = max_bytes
-    return (post or request)("/api/work/lease", key, body, 120)
+    return (request if post is None else post)("/api/work/lease", key, body, timeout=120)
 
 
 def renew(key, lease_id, bytes_done=None, bytes_total=None, name=None, post=None):
@@ -54,12 +54,14 @@ def renew(key, lease_id, bytes_done=None, bytes_total=None, name=None, post=None
     if bytes_done is not None:
         body["bytesDone"] = int(bytes_done)
         body["bytesTotal"] = int(bytes_total)
-    return (post or request)("/api/work/lease", key, body, timeout=30)
+    return (request if post is None else post)("/api/work/lease", key, body, timeout=30)
 
 
 def release(key, lease_id, post=None):
     """Give a lease back after a failed build, so the lane can lease again at once instead of after it lapses."""
-    return (post or request)("/api/work/lease", key, {"leaseId": lease_id, "release": True}, timeout=30)
+    return (request if post is None else post)(
+        "/api/work/lease", key, {"leaseId": lease_id, "release": True}, timeout=30
+    )
 
 
 def complete(key, lease_id, torrent, manifest, block_proofs=None, post=None):
@@ -67,4 +69,4 @@ def complete(key, lease_id, torrent, manifest, block_proofs=None, post=None):
     from proofs.answer()."""
     body = {"leaseId": lease_id, "torrent": base64.b64encode(torrent).decode(), "manifest": manifest}
     body |= block_proofs or {}
-    return (post or request)("/api/work/complete", key, body, timeout=330)
+    return (request if post is None else post)("/api/work/complete", key, body, timeout=330)

@@ -84,9 +84,9 @@ def run(args, *, post=None, sleep=None, trackers_of=None):
     What the seam does not cover: once a job is leased, its heartbeat (renewal.Lease), the build and the block
     proofs call the API directly, so a test that scripts a 200 job would still reach the network. The cases in
     tests/runner.py stop at the poll boundary for that reason."""
-    post = post or site.request
-    sleep = sleep or time.sleep
-    trackers_of = trackers_of or api.trackers
+    post = site.request if post is None else post
+    sleep = time.sleep if sleep is None else sleep
+    trackers_of = api.trackers if trackers_of is None else trackers_of
     user.YES = args.yes
     try:
         key = user.load_key()
@@ -227,8 +227,8 @@ def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post=None,
         pending = state.load(args.name)
     except OSError as e:
         sys.exit(f"error: {e}")
-    post = post or site.request
-    sleep = sleep or time.sleep
+    post = site.request if post is None else post
+    sleep = time.sleep if sleep is None else sleep
     loop = LoopState(pending=pending)
     while True:
         outcome = _step(args, loop, key, trackers, max_bytes, max_download_rate, post=post)

@@ -50,6 +50,14 @@ class Script:
         return [p for p, _b, _t in self.calls]
 
 
+class FalsyScript(Script):
+    """A script that compares falsy, like an exhausted queue. The seam must still be used: falling back to the
+    live site here would be a request to pirateface.co from a test."""
+
+    def __len__(self):
+        return 0
+
+
 class Sleeps:
     """Records each pause; raises StopLoop once the expected number have been seen."""
 
@@ -112,7 +120,7 @@ class Loop(unittest.TestCase):
         the lease, keeps its hashed files, and asks for the next job instead of stopping."""
         job = {"leaseId": OTHER, "repoId": "a/b", "revision": "c" * 40, "files": [{"path": "x.gguf", "size": 1}]}
         state.save(job, "t")
-        checkpoint.save_files(job, 1 << 18, False, {}, "t")
+        checkpoint.save_files(job, 1 << 18, False, [], "t")
         hashed = checkpoint._path("t", "files")
         script = Script((410, {"error": "expired"}), (204, None))
         with contextlib.redirect_stderr(io.StringIO()) as err:
@@ -125,13 +133,23 @@ class Loop(unittest.TestCase):
     def test_a_failed_poll_doubles_the_pause_and_a_site_answer_resets_it(self):
         """30, then 60, then the answer to an empty queue resets it so the next failure starts at 30 again."""
         empty = (204, None)
-        script = Script((503, {"error": "busy"}), (503, {"error": "busy"}), empty, (503, {"error": "busy"}), empty)
-        self.drive(script, [30, 60, self.args.idle, 30, self.args.idle])
-        self.assertEqual(script.paths().count("/api/work/lease"), 5)
+        busy = (503, {"error": "busy"})
+        script = Script(busy, busy, busy, empty, busy, empty)
+        self.drive(script, [30, 60, 120, self.args.idle, 30, self.args.idle])
+        self.assertEqual(script.paths().count("/api/work/lease"), 6)
 
     def test_a_poll_that_could_not_reach_the_site_is_the_same_curve(self):
-        script = Script((0, {"error": "could not reach"}), (0, {"error": "could not reach"}), (204, None))
-        self.drive(script, [30, 60, self.args.idle])
+        down = (0, {"error": "could not reach"})
+        script = Script(*[down] * 6, (204, None))
+        self.drive(script, [30, 60, 120, 240, 300, 300, self.args.idle])
+
+    def test_a_falsy_callable_is_still_the_seam(self):
+        """`post or site.request` would replace an exhausted script with the live site. `is None` does not."""
+        self.args.once = True
+        script = FalsyScript((204, None))
+        self.assertEqual(len(script), 0)
+        self.assertEqual(runner.run(self.args, post=script, sleep=Sleeps(0), trackers_of=lambda key: []), 0)
+        self.assertEqual(script.paths(), ["/api/work/lease"])
 
     def test_nothing_queued_waits_the_idle_interval_and_says_so(self):
         script = Script((204, None), (204, None))
