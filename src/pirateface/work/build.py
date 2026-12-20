@@ -110,7 +110,9 @@ def _verify(files, sums, revision):
         if size != f["size"]:
             raise WorkError(f"{f['path']} is {size} bytes from Hugging Face, not {f['size']}.")
         if f.get("sha256") and digest != f["sha256"]:
-            raise WorkError(f"{f['path']} does not match its LFS SHA-256 at {revision[:12]}.")
+            raise WorkError(
+                f"{f['path']} does not match its LFS SHA-256 at {revision[:12]}: expected {f['sha256']}, got {digest}."
+            )
     return [{"path": f["path"], "sha256": sums[f["path"]][0]} for f in files]
 
 
