@@ -5,16 +5,15 @@ Split from torrent.py.
 
 import atexit
 import contextlib
-import shutil
 import signal
 import sys
-from pathlib import Path
 
 import libtorrent as lt
 
 from pirateface import config
 from pirateface._internal.http import user_agent as _user_agent
 from pirateface.client import alerts
+from pirateface.client.torrent import staging
 from pirateface.client.torrent.state import CACHE_DIR, _handles, _lock
 
 _session = None
@@ -67,6 +66,8 @@ def _get_session():
             settings["download_rate_limit"] = config.SWARM_DOWNLOAD_RATE
         if config.SWARM_NO_DHT:
             settings["enable_dht"] = False
+        staging.stage_dir(CACHE_DIR)
+        staging.sweep(CACHE_DIR)
         _session = lt.session(settings)
         alerts.start_pump(_session, debug)
     return _session
@@ -74,26 +75,22 @@ def _get_session():
 
 @atexit.register
 def _cleanup():
-    if _session is None:
-        return
-    # Never block interpreter exit behind a fetch thread holding _lock: give up on the snapshot and let
-    # the OS reclaim the files. close() still runs below, whether or not the snapshot was taken: a session
-    # left alive with its daemon pump thread blocked aborts the interpreter in finalization, which is the
-    # one thing this hook exists to prevent.
-    handles = []
-    if _lock.acquire(timeout=1):
-        try:
-            handles = [h for h in _handles.values() if isinstance(h, lt.torrent_handle)]
-        finally:
-            _lock.release()
-    downloads = CACHE_DIR / "downloads"
-    for h in handles:
-        with contextlib.suppress(Exception):
-            save_path = Path(h.status().save_path)
-            _session.remove_torrent(h)
-            if save_path.parent == downloads:
-                shutil.rmtree(save_path, ignore_errors=True)
-    close()
+    if _session is not None:
+        # Never block interpreter exit behind a fetch thread holding _lock: give up on the snapshot and let
+        # the OS reclaim the files. close() still runs below, whether or not the snapshot was taken: a session
+        # left alive with its daemon pump thread blocked aborts the interpreter in finalization, which is the
+        # one thing this hook exists to prevent.
+        handles = []
+        if _lock.acquire(timeout=1):
+            try:
+                handles = [h for h in _handles.values() if isinstance(h, lt.torrent_handle)]
+            finally:
+                _lock.release()
+        for h in handles:
+            with contextlib.suppress(Exception):
+                _session.remove_torrent(h)
+        close()
+    staging.cleanup(CACHE_DIR)
 
 
 def close():
